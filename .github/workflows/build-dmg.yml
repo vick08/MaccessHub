@@ -1,0 +1,79 @@
+name: Build macOS DMG
+
+on:
+  push:
+    branches:
+      - ci/macos-dmg
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run logic checks (make check)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          if ! make check 2>&1 | tee build/check.log; then
+            echo "### make check failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 120 build/check.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Install xcodegen if needed
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Build Universal Release App & Ad-Hoc Sign
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          VERSION="$(grep -m1 'MARKETING_VERSION:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          if ! xcodebuild -project MaccessHub.xcodeproj -scheme MaccessHub -configuration Release \
+            -derivedDataPath build/pkg \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build/xcodebuild.log; then
+            echo "### xcodebuild failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:" build/xcodebuild.log | tail -n 120 >> "$GITHUB_STEP_SUMMARY" || true
+            tail -n 80 build/xcodebuild.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          BUNDLE="build/pkg/Build/Products/Release/MaccessHub.app"
+          SPARKLE="$BUNDLE/Contents/Frameworks/Sparkle.framework"
+          if [ -d "$SPARKLE" ]; then
+            for x in "$SPARKLE"/Versions/B/XPCServices/*.xpc; do
+              [ -e "$x" ] && codesign --force --sign - "$x"
+            done
+            [ -e "$SPARKLE/Versions/B/Autoupdate" ] && codesign --force --sign - "$SPARKLE/Versions/B/Autoupdate"
+            [ -e "$SPARKLE/Versions/B/Updater.app" ] && codesign --force --sign - "$SPARKLE/Versions/B/Updater.app"
+            codesign --force --sign - "$SPARKLE"
+          fi
+          codesign --force --entitlements Sources/MaccessHub/MaccessHub.entitlements --sign - "$BUNDLE"
+          codesign --verify --deep --strict --verbose=1 "$BUNDLE"
+
+          mkdir -p dist
+          STAGE="$(mktemp -d)"
+          cp -R "$BUNDLE" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "MaccessHub" -srcfolder "$STAGE" -ov -format UDZO dist/MaccessHub.dmg
+          rm -rf "$STAGE"
+          ls -lh dist/MaccessHub.dmg
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaccessHub-dmg
+          path: dist/MaccessHub.dmg
+          if-no-files-found: error
